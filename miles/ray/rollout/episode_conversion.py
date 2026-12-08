@@ -63,9 +63,11 @@ def _windows(branch, width: int):
 
 
 def convert_episodes(args, samples):
-    """Preserve episode-level GRPO math while scheduling independent segments."""
-    if args.advantage_estimator != "grpo" or getattr(args, "train_backend", "megatron") not in SUPPORTED_BACKENDS:
-        raise ValueError("Segmented episodes require GRPO on megatron or dmodel backend")
+    """Preserve episode-level GRPO and GSPO while scheduling independent segments."""
+    if args.advantage_estimator not in {"grpo", "gspo"} or getattr(args, "train_backend", "megatron") not in SUPPORTED_BACKENDS:
+        raise ValueError("Segmented episodes require GRPO or GSPO on megatron or dmodel backend")
+    if args.advantage_estimator == "gspo" and (getattr(args, "use_tis", False) or len(samples) != args.global_batch_size):
+        raise ValueError("Segmented GSPO requires one complete episode batch without TIS")
     if not args.use_dynamic_global_batch_size or getattr(args, "ppo_epochs", 1) != 1:
         raise ValueError("Segmented episodes require dynamic_global_batch_size and ppo_epochs=1")
 
@@ -144,6 +146,8 @@ def convert_episodes(args, samples):
     data["sample_weights"] = [weight * batch_size / len(samples) for weight in weights]
     data["rollout_ids"] = list(range(batch_size))
     data["rollout_mask_sums"] = [sum(mask) for mask in data["loss_masks"]]
+    if args.advantage_estimator == "gspo":
+        data["sequence_group_ids"] = group_ids
     data["raw_reward"] = raw_rewards
     data["training_token_counts"] = {
         "model_input_tokens": sum(len(s.tokens) for s, g in zip(segments, group_ids, strict=True) if g >= 0),

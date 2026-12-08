@@ -27,6 +27,7 @@ from miles.backends.training_utils.metrics.log_utils import (
 )
 from miles.backends.training_utils.parallel import get_parallel_state
 from miles.backends.training_utils.replay import routing_replay
+from miles.backends.training_utils.sequence_groups import prepare_sequence_groups
 from miles.backends.training_utils.torch_native.offload import move_train_state
 from miles.backends.training_utils.torch_native.step_runner import StepRunner
 from miles.backends.training_utils.types import TrainStepOutcome, TrainStepOutput
@@ -60,6 +61,9 @@ TRAIN_KEYS = FORWARD_ONLY_KEYS + [
     "rollout_topk_token_ids",
     "rollout_topk_lengths",
     "rollout_topk_log_probs",
+    "sequence_group_ids",
+    "sequence_group_kl",
+    "sequence_segment_kl",
 ]
 SAMPLING_MASK_KEYS = ["rollout_sampling_mask_ids", "rollout_sampling_mask_offsets"]
 
@@ -206,6 +210,7 @@ class TorchNativeTrainRayActor(TrainRayActor):
         routing_replay.rewind()
 
         compute_advantages_and_returns(self.args, rollout_data)
+        prepare_sequence_groups(self.args, rollout_data, num_microbatches)
         log_rollout_data(rollout_id, self.args, rollout_data)
         self._before_optimizer_steps(rollout_id, rollout_data)
 

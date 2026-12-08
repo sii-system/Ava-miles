@@ -169,6 +169,41 @@ def _gather_tracker(monkeypatch):
     return refs, calls
 
 
+def test_fused_experts_are_published_once_after_all_slices_arrive(monkeypatch):
+    model = torch.nn.Module()
+    model.config = SimpleNamespace()
+    model.gate = torch.nn.Parameter(torch.arange(12, dtype=torch.float32).reshape(2, 2, 3))
+    model.up = torch.nn.Parameter(model.gate.detach() + 20)
+    key = "model.layers.0.mlp.experts.gate_up_proj"
+    template = torch.empty(2, 4, 3)
+    header = SimpleNamespace(key=key, shape=template.shape)
+    views = {
+        source: {
+            expert: (header, SimpleNamespace(view=template[expert, start : start + 2]))
+            for expert in range(2)
+        }
+        for source, start in (("gate", 0), ("up", 2))
+    }
+    monkeypatch.setattr(impl, "get_model_type_for_config", lambda _: "test_moe")
+    monkeypatch.setattr(impl, "get_family", lambda _: SimpleNamespace(adapter_cls=lambda _: object()))
+    monkeypatch.setattr(impl, "load_hf_weight_map", lambda _: {})
+    reader = getattr(impl._dmodel_hf_sharded, "read_hf_weight_views", impl._dmodel_hf_sharded._metadata)
+    monkeypatch.setattr(impl._dmodel_hf_sharded, reader.__name__, lambda *_: ({key: header}, views))
+    _, calls = _gather_tracker(monkeypatch)
+    args = Namespace(hf_checkpoint="unused", update_weight_buffer_size=256, dmodel_publish_max_tensor_mb=8192)
+    iterator = impl.DModelHfWeightIterator.build(
+        args,
+        model,
+        required_placement=WeightUpdatePlacement(gather_pp=False),
+        model_name="TestConfig",
+        quantization_config=None,
+    )
+
+    (name, published), = [entry for bucket in iterator.iter_hf_weights(None) for entry in bucket]
+    assert name == key and len(calls) == 2
+    torch.testing.assert_close(published, torch.cat((model.gate, model.up), dim=1))
+
+
 def test_public_iterator_native_inventory_atomic_pairs_and_preserved_values(setup, policy, monkeypatch):
     with torch.no_grad():
         setup[0].norm.weight.fill_(1.001)  # FP32 update between adjacent BF16 values.

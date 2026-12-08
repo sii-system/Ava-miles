@@ -72,8 +72,8 @@ class DModelTrainRayActor(TorchNativeTrainRayActor):
         indep_dp_store_addr: str | None,
     ) -> int | None:  # type: ignore[override]
         validate_dmodel_args(args)
-        if with_ref or with_opd_teacher:
-            raise ValueError("the initial DModel backend does not build reference or OPD models")
+        if with_opd_teacher:
+            raise ValueError("DModel does not support OPD teachers")
         if recv_ckpt_src_rank is not None:
             raise ValueError("the initial DModel backend does not support checkpoint healing")
         if indep_dp_info.quorum_id != 0 or indep_dp_store_addr is not None:
@@ -93,6 +93,11 @@ class DModelTrainRayActor(TorchNativeTrainRayActor):
         self.model_parts = [self.model]
         self.optimizers = [self.optimizer]
         set_parallel_state(create_dmodel_parallel_state(self.engine.parallelism))
+        if with_ref:
+            model, head = self.engine.build_reference(args.ref_load)
+            self.ref_runner = DModelStepRunner(
+                model, None, None, head, max_grad_norm=0, parallelism=self.engine.parallelism
+            )
 
         if get_parallel_state().is_metrics_rank:
             init_tracking(args, primary=False)
@@ -126,6 +131,7 @@ class DModelTrainRayActor(TorchNativeTrainRayActor):
             max_grad_norm=self.engine.config.training.max_grad_norm,
             sync_every_microbatch=self.engine.config.training.gradient_accumulation_sync_grad,
             parallelism=self.engine.parallelism,
+            keep_train_mode=self.args.advantage_estimator == "gspo",
         )
 
     def _before_optimizer_steps(self, rollout_id: int, rollout_data: dict) -> None:

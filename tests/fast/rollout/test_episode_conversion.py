@@ -87,18 +87,26 @@ def test_episode_segments_and_weights_are_backend_neutral(backend: str) -> None:
 
 
 def test_unknown_backend_fails_closed() -> None:
-    with pytest.raises(ValueError, match="require GRPO on megatron or dmodel"):
+    with pytest.raises(ValueError, match="require GRPO or GSPO on megatron or dmodel"):
         convert_episodes(options("unknown"), [episode(index, [2]) for index in range(4)])
 
 
 @pytest.mark.parametrize("backend", ["megatron", "dmodel"])
 @pytest.mark.parametrize("prune", [False, True])
-def test_segmented_gspo_rejected_before_episode_conversion(backend, prune):
+def test_segmented_gspo_requires_complete_episode_batch(backend, prune):
     args = options(backend)
     args.advantage_estimator = "gspo"
     args.agent_fleet_prune_zero_advantage = prune
-    with pytest.raises(ValueError, match="require GRPO"):
+    with pytest.raises(ValueError, match="one complete episode batch"):
         convert_episodes(args, [])
+
+
+def test_segmented_gspo_preserves_episode_ids():
+    args = options("dmodel")
+    args.advantage_estimator = "gspo"
+    converted = convert_episodes(args, [episode(0, [2, 3]), *[episode(i, [2]) for i in range(1, 4)]])
+    assert converted["sequence_group_ids"] == [0, 0, 1, 2, 3, -1, -1, -1]
+    assert converted["sample_weights"][:2] == pytest.approx([0.8, 1.2])
 
 
 def test_dmodel_routing_replay_uses_bound_model_shape() -> None:

@@ -1,4 +1,5 @@
 from contextlib import nullcontext
+from copy import deepcopy
 import logging
 
 import torch
@@ -87,13 +88,7 @@ class DModelEngine:
 
         import dmodel.operators as op_glue
         from dmodel.parallelism.compile import configure_compile, maybe_compile_muon
-        from dmodel.train import (
-            apply_config_overrides,
-            apply_parallelism,
-            build_meta_model,
-            materialise_and_init_weights,
-            resolve_model_config,
-        )
+        from dmodel.train import apply_config_overrides, resolve_model_config
         from dmodel.training.chunked_loss import get_chunked_cross_entropy_head
         from dmodel.utils.train_utils import configure_determinism, set_seed
 
@@ -115,22 +110,13 @@ class DModelEngine:
 
         self.family, self.model_config = resolve_model_config(self.config)
         self.model_config = apply_config_overrides(self.config, self.model_config)
-        model = build_meta_model(self.config, self.family, self.model_config)
-        install_rl_output_head(model)
+        self.model, self.parallelism = self._build_policy(
+            self.config, disable_prefetch=not getattr(args, "_dmodel_fsdp_explicit_prefetch", True)
+        )
         op_glue.refresh_report()
         if torch.distributed.get_rank() == 0:
             logger.info("DModel operator binding report:\n%s", op_glue.report().describe())
 
-        self.model, self.parallelism = apply_parallelism(
-            model,
-            self.config,
-            torch.distributed.get_world_size(),
-        )
-        if not getattr(args, "_dmodel_fsdp_explicit_prefetch", True):
-            _disable_explicit_fsdp_prefetch(self.model)
-
-        with _OffloadedShardRNG() if self.config.parallelism.fsdp_cpu_offload else nullcontext():
-            materialise_and_init_weights(self.model, self.config, device, self.family, self.model_config)
         _freeze_moe_routing(
             self.model,
             freeze_gate=args.dmodel_freeze_router_gate,
@@ -154,3 +140,55 @@ class DModelEngine:
             muon_prefetch=getattr(args, "dmodel_muon_prefetch", False),
         )
         maybe_compile_muon(self.optimizer, self.config.compile)
+
+    def _build_policy(self, config, *, disable_prefetch=False, parallelism=None):
+        import dmodel.train as dmodel_train
+
+        device = f"cuda:{torch.cuda.current_device()}"
+        model = dmodel_train.build_meta_model(config, self.family, self.model_config)
+        install_rl_output_head(model)
+        if parallelism is None:
+            model, parallelism = dmodel_train.apply_parallelism(model, config, torch.distributed.get_world_size())
+        else:
+            model = _shard_reference(model, config, parallelism)
+        if disable_prefetch:
+            _disable_explicit_fsdp_prefetch(model)
+        with _OffloadedShardRNG() if config.parallelism.fsdp_cpu_offload else nullcontext():
+            dmodel_train.materialise_and_init_weights(model, config, device, self.family, self.model_config)
+        return model, parallelism
+
+    def build_reference(self, checkpoint):
+        from dmodel.training.chunked_loss import get_chunked_cross_entropy_head
+
+        config = deepcopy(self.config)
+        config.model.path = checkpoint
+        config.system.resume_from = None
+        config.ac.mode = "none"
+        config.compile.enable = False
+        with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+            model, _ = self._build_policy(config, parallelism=self.parallelism)
+        model.requires_grad_(False).eval()
+        return model, get_chunked_cross_entropy_head(model)
+
+
+def _shard_reference(model, config, parallelism):
+    """Reuse the actor's existing process groups for a frozen forward-only model."""
+    from dmodel.parallelism.context_parallel import apply_context_parallel
+    from dmodel.parallelism.data_parallel import apply_fsdp
+    from dmodel.parallelism.expert_parallel import apply_expert_parallel
+    from dmodel.utils.config import TORCH_DTYPE_MAP
+
+    # DModel RL validates TP=PP=1. The reference has no activation checkpointing or gradient updates.
+    model = apply_context_parallel(model, parallelism)
+    if parallelism.enable_ep:
+        model = apply_expert_parallel(model, parallelism)
+    return apply_fsdp(
+        model,
+        parallelism,
+        reshard_after_forward=config.parallelism.fsdp_reshard_after_forward,
+        set_unshard_in_current_stream=config.parallelism._set_unshard_async_op,
+        param_dtype=TORCH_DTYPE_MAP[config.training.param_mixed_precision],
+        reduce_dtype=TORCH_DTYPE_MAP[config.training.reduce_mixed_precision],
+        cpu_offload=config.parallelism.fsdp_cpu_offload,
+        router_dtype=TORCH_DTYPE_MAP.get(config.training.router_dtype),
+    )

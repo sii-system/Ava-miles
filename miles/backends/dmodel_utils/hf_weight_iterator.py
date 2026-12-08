@@ -1,5 +1,6 @@
 """Publish native parameter shards through the model family's HF checkpoint views."""
 
+from collections import defaultdict
 from pathlib import Path
 
 from dmodel.models.registry import get_family, get_model_type_for_config
@@ -12,6 +13,22 @@ from miles.backends.fsdp_utils.dtensor import gather_full_param
 from miles.backends.training_utils.weight_update.hf_weight_iterator import HfWeightIteratorBase, WeightUpdatePlacement
 from miles.backends.training_utils.weight_update.hf_weight_iterator.atomic_groups import get_hf_atomic_update_groups
 from miles.backends.training_utils.weight_update.hf_weight_iterator.bucketing import assemble_atomic_update_groups
+
+
+def _coalesce_expert_views(source_shape, hf_shape, views):
+    """Collapse regularly spaced expert slices into one copy into the HF tensor."""
+    first_expert, first = views[0]
+    if first_expert == 0 and len(views) == source_shape[0] == hf_shape[0] and len(views) > 1:
+        step = views[1][1].storage_offset() - first.storage_offset()
+        if step > 0 and all(
+            expert == index
+            and view.shape == first.shape
+            and view.stride() == first.stride()
+            and view.storage_offset() == first.storage_offset() + index * step
+            for index, (expert, view) in enumerate(views)
+        ):
+            return [(None, (len(views), *first.shape), (step, *first.stride()), first.storage_offset())]
+    return [(expert, view.shape, view.stride(), view.storage_offset()) for expert, view in views]
 
 
 class DModelHfWeightIterator(HfWeightIteratorBase):
@@ -32,19 +49,28 @@ class DModelHfWeightIterator(HfWeightIteratorBase):
         state = get_model_state_dict(self.model)
         self.max_source_bytes = self.args.dmodel_publish_max_tensor_mb << 20
         groups = get_hf_atomic_update_groups(family.replace("_", ""), q_lora_rank=getattr(config, "q_lora_rank", None))
-        self.plan = {}
-        names = {}
+        headers = {}
+        copies_by_source = {}
+        contributors = defaultdict(set)
         for source, parts in mappings.items():
             if state[source].nbytes > self.max_source_bytes:
                 raise ValueError(f"{source} requires {state[source].nbytes} bytes, ceiling {self.max_source_bytes}")
-            self.plan[source] = []
+            views_by_name = defaultdict(list)
             for expert, (header, mapping) in sorted(parts.items()):
-                names[header.key] = source
-                self.plan[source].append((expert, header, mapping.view))
+                headers[header.key] = header
+                contributors[header.key].add(source)
+                views_by_name[header.key].append((expert, mapping.view))
+            copies_by_source[source] = {
+                name: _coalesce_expert_views(state[source].shape, headers[name].shape, views)
+                for name, views in views_by_name.items()
+            }
 
-        self.groups = [g for g in groups if any(key.endswith(g.suffixes) for key in names)]
-        blocks = assemble_atomic_update_groups(([(name, names[name])] for name in sorted(names)), self.groups)
-        self.sources = tuple(dict.fromkeys(source for block in blocks for _, source in block))
+        self.plan = copies_by_source
+        self.headers = headers
+        self.remaining_by_name = {name: len(sources) for name, sources in contributors.items()}
+        self.groups = [g for g in groups if any(key.endswith(g.suffixes) for key in contributors)]
+        blocks = assemble_atomic_update_groups(([(name, contributors[name])] for name in sorted(contributors)), self.groups)
+        self.sources = tuple(dict.fromkeys(source for block in blocks for _, sources in block for source in sorted(sources)))
 
     def _hf_atomic_update_groups(self):
         return self.groups
@@ -60,6 +86,8 @@ class DModelHfWeightIterator(HfWeightIteratorBase):
     def _iter_hf_param_units(self, weights, *, materialize):
         state = get_model_state_dict(self.model)
         pending = None
+        remaining = self.remaining_by_name.copy()
+        assembling = {}
         try:
             for index, source in enumerate(self.sources):
                 full = pending if pending is not None else gather_full_param(state[source], async_op=True)
@@ -71,11 +99,21 @@ class DModelHfWeightIterator(HfWeightIteratorBase):
                     if state[source].nbytes + following.nbytes <= self.max_source_bytes:
                         pending = gather_full_param(following, async_op=True)
                 if materialize:
-                    for expert, header, view in self.plan[source]:
-                        value = full.new_empty(header.shape)
-                        value.as_strided(view.shape, view.stride()).copy_(full if expert is None else full[expert])
-                        yield [(header.key, value)]
+                    for name, copies in self.plan[source].items():
+                        value = assembling.get(name)
+                        if value is None:
+                            value = full.new_empty(self.headers[name].shape)
+                        for expert, shape, stride, offset in copies:
+                            value.as_strided(shape, stride, offset).copy_(full if expert is None else full[expert])
+                        remaining[name] -= 1
+                        if remaining[name] == 0:
+                            assembling.pop(name, None)
+                            yield [(name, value)]
+                        else:
+                            assembling[name] = value
                 del full
+            if assembling:
+                raise RuntimeError(f"Incomplete HF tensors: {sorted(assembling)}")
         finally:
             if isinstance(pending, AsyncCollectiveTensor):
                 pending.wait()

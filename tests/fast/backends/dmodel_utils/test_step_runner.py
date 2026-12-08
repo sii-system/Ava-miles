@@ -16,11 +16,12 @@ class _Model(nn.Module):
         return torch.ones((1, 2, 3)) * self.weight
 
 
-def test_forward_only_temporarily_uses_eval_and_restores_train(monkeypatch):
+@pytest.mark.parametrize("keep_train_mode", [False, True])
+def test_forward_only_uses_requested_mode_and_restores_train(monkeypatch, keep_train_mode):
     model = _Model()
     model.train()
     optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
-    runner = DModelStepRunner(model, optimizer, None, object(), max_grad_norm=1.0)
+    runner = DModelStepRunner(model, optimizer, None, object(), max_grad_norm=1.0, keep_train_mode=keep_train_mode)
     states = []
 
     monkeypatch.setattr(
@@ -31,7 +32,7 @@ def test_forward_only_temporarily_uses_eval_and_restores_train(monkeypatch):
     result = runner.forward_only_step([{}], lambda _scores, _batch: "ok")
 
     assert result == ["ok"]
-    assert states == [False]
+    assert states == [keep_train_mode]
     assert model.training is True
 
 

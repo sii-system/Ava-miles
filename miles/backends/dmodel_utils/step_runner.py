@@ -52,7 +52,16 @@ class DModelStepRunner:
     """Drive RL forwards/backwards while preserving DModel FSDP sync semantics."""
 
     def __init__(
-        self, model, optimizer, scheduler, output_head, *, max_grad_norm: float, sync_every_microbatch: bool = False, parallelism=None
+        self,
+        model,
+        optimizer,
+        scheduler,
+        output_head,
+        *,
+        max_grad_norm: float,
+        sync_every_microbatch: bool = False,
+        parallelism=None,
+        keep_train_mode: bool = False,
     ):
         self.model = model
         self.optimizer = optimizer
@@ -61,6 +70,7 @@ class DModelStepRunner:
         self.parallelism = parallelism
         self.max_grad_norm = max_grad_norm
         self.sync_every_microbatch = sync_every_microbatch
+        self.keep_train_mode = keep_train_mode
 
     def _forward(self, batch: dict) -> DModelPolicyScores:
         layout = None
@@ -76,7 +86,8 @@ class DModelStepRunner:
 
     def forward_only_step(self, batches: Iterable[dict], compute: Callable) -> list:
         was_training = self.model.training
-        self.model.eval()
+        if not self.keep_train_mode:
+            self.model.eval()
         try:
             return [compute(self._forward(batch), batch) for batch in batches]
         finally:

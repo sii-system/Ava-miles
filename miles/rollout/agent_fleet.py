@@ -33,6 +33,11 @@ def _assemble_episode(original, samples: list, receipt: dict):
 class FleetRollout(AvaCoreRollout):
     async def finish(self, sample, row, traces, reward, sampling_params, *, evaluation):
         version = getattr(self.args, "fleet_weight_version", None)
+        async_sampling = getattr(self.args, "fully_async", False)
+
+        def valid_version(recorded):
+            return str(recorded).isdigit() if async_sampling else str(recorded) == version
+
         for node in iter_trace_nodes(traces):
             if not node.generated:
                 continue
@@ -44,12 +49,12 @@ class FleetRollout(AvaCoreRollout):
                 raise ValueError(f"Unexpected model finish reason: {reason!r}")
             spans = meta.get("weight_versions")
             if spans is None:
-                matches = str(meta.get("weight_version")) == version
+                matches = valid_version(meta.get("weight_version"))
             else:
                 count = sum(len(segment.tokens) for segment in node.segments if segment.is_generated)
                 offset = 0
                 for span in spans:
-                    if str(span["version"]) != version or span["start"] != offset or span["end"] <= offset:
+                    if not valid_version(span["version"]) or span["start"] != offset or span["end"] <= offset:
                         raise ValueError("Unexpected policy version or token offset in the recorded trace")
                     offset = span["end"]
                 matches = offset == count
