@@ -1,33 +1,39 @@
+from functools import partial
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
-from miles.backends.dmodel_utils import actor
+from miles.ray import placement_group
 
 
-@pytest.mark.parametrize("rank", [0, 1])
-@pytest.mark.parametrize("stale", [False, True])
-def test_policy_acknowledgement_is_broadcast_from_driver(monkeypatch, rank, stale):
-    calls = []
+@pytest.mark.asyncio
+@pytest.mark.parametrize("versions", [["2"], ["2", 2, "2"], ["2", "1", "2"]])
+async def test_publication_requires_every_rollout_engine_to_acknowledge(monkeypatch, versions):
+    controller = SimpleNamespace(end_update_weights=AsyncMock())
 
-    class Engine:
-        async def get_weight_version(self):
-            calls.append(rank)
-            return 1 if stale else 2
+    async def read_version(version):
+        controller.end_update_weights.assert_awaited_once()
+        return version
 
-    def broadcast(rows, src, group):
-        assert src == 0 and group == "gloo"
-        if rank:
-            rows[0] = {"passed": not stale, "version": 2}
+    engines = [
+        SimpleNamespace(get_weight_version=AsyncMock(side_effect=partial(read_version, version)))
+        for version in versions
+    ]
+    info = SimpleNamespace(rollout_engines=engines, snapshot_cell_id_to_hashes={})
+    controller.start_update_weights = AsyncMock(return_value=info)
+    trainer = SimpleNamespace(update_weights=AsyncMock(return_value=2))
+    executor = SimpleNamespace(set_weight_version=AsyncMock())
+    monkeypatch.setattr(placement_group, "is_event_logger_initialized", lambda: False)
+    args = SimpleNamespace(ci_ft_test_actions=None, ci_ft_test_actions_path=None)
 
-    monkeypatch.setattr(actor.dist, "get_rank", lambda: rank)
-    monkeypatch.setattr(actor.dist, "broadcast_object_list", broadcast)
-    monkeypatch.setattr(actor, "get_gloo_group", lambda: "gloo")
-    trainer = SimpleNamespace(weight_updater=SimpleNamespace(weight_version=2))
-    verify = actor.DModelTrainRayActor._verify_weight_version
-    if stale:
-        with pytest.raises(RuntimeError, match="not acknowledged"):
-            verify(trainer, [Engine(), Engine()])
+    if "1" in versions:
+        with pytest.raises(RuntimeError, match="Inference engine weight_version mismatch"):
+            await placement_group.update_weights(args, trainer, executor, controller)
+        executor.set_weight_version.assert_not_awaited()
     else:
-        verify(trainer, [Engine(), Engine()])
-    assert calls == ([] if rank else [0, 0])
+        await placement_group.update_weights(args, trainer, executor, controller)
+        executor.set_weight_version.assert_awaited_once_with(2, trainer_model_id=None)
+    trainer.update_weights.assert_awaited_once_with(info=info, rollout_id=None)
+    for engine in engines:
+        engine.get_weight_version.assert_awaited_once_with()

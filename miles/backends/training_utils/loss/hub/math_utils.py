@@ -251,7 +251,10 @@ def compute_gspo_kl(
             raise ValueError("Grouped GSPO requires a verified pre-update forward pass")
         for kl, cached in zip(ppo_kl, sequence_segment_kl, strict=True):
             if not torch.isclose(kl.detach().double(), cached.double(), atol=1e-4, rtol=1e-4):
-                raise RuntimeError("Grouped GSPO forward drift: check dropout, routing replay and optimizer steps")
+                raise RuntimeError(
+                    f"Grouped GSPO forward drift: live_segment_kl={kl.detach().item():.9g}, "
+                    f"cached_segment_kl={cached.item():.9g}"
+                )
         # Every segment uses the episode's clipping decision. Its local mean
         # retains the gradient; sample_weights supply its token fraction once.
         ppo_kl = [group.to(kl) + (kl - kl.detach()) for kl, group in zip(ppo_kl, sequence_group_kl, strict=True)]

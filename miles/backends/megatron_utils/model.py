@@ -291,6 +291,7 @@ def forward_only(
     store_prefix: str = "",
     fp32_output: bool = True,
     use_rollout_sampling_mask: bool = False,
+    keep_train_mode: bool = False,
 ) -> dict[str, list[torch.Tensor]]:
     """Run forward passes only and collect non-loss outputs (e.g., logprobs).
 
@@ -385,9 +386,10 @@ def forward_only(
 
         return output_tensor, partial(f, **callback_kwargs)
 
-    # Turn on evaluation mode which disables dropout.
+    # Grouped GSPO compares pre-update and backward-pass log-probs; keep train()
+    # when dropout is zero so stateful layers (e.g. GDN/Mamba) match exactly.
     for model_module in model:
-        model_module.eval()
+        model_module.train() if keep_train_mode else model_module.eval()
 
     if args.custom_megatron_before_log_prob_hook_path:
         from miles.utils.function_registry import load_function

@@ -19,8 +19,6 @@ from miles.backends.training_utils.metrics.update import collect_update_metrics
 from miles.backends.training_utils.parallel import get_parallel_state, set_parallel_state
 from miles.backends.training_utils.replay import routing_replay
 from miles.backends.training_utils.torch_native.actor import TorchNativeTrainRayActor
-from miles.backends.training_utils.weight_update.version import acknowledge_versions
-from miles.utils import async_utils
 from miles.utils.context_utils import with_defer
 from miles.utils.distributed_utils import get_gloo_group
 from miles.utils.ft_utils.indep_dp import IndepDPInfo
@@ -164,19 +162,6 @@ class DModelTrainRayActor(TorchNativeTrainRayActor):
         self.dmodel_gc.collect_between_steps(
             self.global_step, after_compile_warmup=self.global_step == self._compile_warmup_step
         )
-
-    def _verify_weight_version(self, engines):
-        version = self.weight_updater.weight_version
-        receipt = [None]
-        if dist.get_rank() == 0:
-            try:
-                receipt[0] = dict(passed=True, **async_utils.run(acknowledge_versions(engines, version)))
-            except Exception as error:
-                receipt[0] = dict(passed=False, error_type=type(error).__name__, version=version)
-        dist.broadcast_object_list(receipt, src=0, group=get_gloo_group())
-        if not receipt[0]["passed"]:
-            raise RuntimeError(f"DModel policy publication was not acknowledged: {receipt[0]}")
-        logger.info("DModel policy publication acknowledged: %s", receipt[0])
 
     def _save_checkpoint(self, rollout_id: int) -> None:
         checkpoint.save(self, rollout_id)

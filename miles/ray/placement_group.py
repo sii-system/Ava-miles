@@ -312,6 +312,16 @@ async def update_weights(
         await inference_controller.abort_update_weights()
         raise
     await inference_controller.end_update_weights(snapshot_cell_id_to_hashes=info.snapshot_cell_id_to_hashes)
+    if weight_version is not None and info.rollout_engines:
+        versions = await asyncio.wait_for(
+            asyncio.gather(*(engine.get_weight_version() for engine in info.rollout_engines)),
+            timeout=30,
+        )
+        if len(versions) != len(info.rollout_engines) or any(str(v) != str(weight_version) for v in versions):
+            raise RuntimeError(
+                f"Inference engine weight_version mismatch: expected={weight_version}, engines={versions!r}"
+            )
+        logger.info("Verified rollout weight_version=%s across %d engine(s)", weight_version, len(versions))
 
     await _maybe_log_inference_engine_weight_checksums(
         args, inference_controller=inference_controller, rollout_id=rollout_id, trainer_model_id=trainer_model_id
