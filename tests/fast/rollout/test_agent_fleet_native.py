@@ -1,5 +1,6 @@
 """Native AvaCore integration tests; skip explicitly when its runtime is absent."""
 
+import asyncio
 from argparse import Namespace
 from copy import deepcopy
 
@@ -10,10 +11,9 @@ pytest.importorskip("ava_core", reason="native AvaCore is not installed; protoco
 from ava_core.core.message import ChatMessage
 from ava_core.core.segment import ChatSegment
 from ava_core.core.trace import Trace
+from miles.rollout.agent_fleet import FleetRollout, _assemble_episode
 from miles.rollout.avacore_rollout import conversation_tips, filled
 from miles.utils.types import Sample
-
-from miles.rollout.agent_fleet import _assemble_episode
 
 
 class Tokenizer:
@@ -49,6 +49,35 @@ def native_traces():
 
     shared = node(None, [10, 11], [20, 21])
     return node(shared, [30], [31]), node(shared, [40], [41, 42])
+
+
+@pytest.mark.parametrize(
+    ("enabled", "sampling_params", "expected"),
+    [
+        (
+            True,
+            {"temperature": 0.7, "return_routed_experts": False},
+            {"temperature": 0.7, "return_routed_experts": True},
+        ),
+        (False, {"temperature": 0.7}, {"temperature": 0.7}),
+    ],
+)
+def test_fleet_rollout_passes_routed_experts_in_sampling_params(enabled, sampling_params, expected):
+    traces = native_traces()
+
+    async def generate(_row, *, sampling_params):
+        assert sampling_params == expected
+        return traces
+
+    rollout = FleetRollout.__new__(FleetRollout)
+    rollout.args = Namespace(use_rollout_routing_replay=enabled)
+    rollout.generate_fn = generate
+    original = sampling_params.copy()
+
+    _, returned, _ = asyncio.run(rollout.rollout(Sample(index=1), sampling_params, evaluation=False))
+
+    assert returned == traces
+    assert sampling_params == original
 
 
 def test_native_trace_to_miles_to_episode_owns_each_generated_token_once():
