@@ -145,12 +145,15 @@ class AvaCoreRollout:
             {**sample.metadata, "prompt": sample.prompt, "label": sample.label},
             key=lambda _: sample.index,
         )
-        replay = {"return_routed_experts": True} if self.args.use_rollout_routing_replay else {}
+        if self.args.use_rollout_routing_replay:
+            # Fleet accepts this through sampling_params. Replay requires capture on every rollout.
+            sampling_params = {**sampling_params, "return_routed_experts": True}
+        generate_options = {}
         if getattr(self.args, "rollout_top_logprobs_num", 0) and not evaluation:
             request = {"sampling_params": dict(sampling_params)}
             configure_rollout_topk_logprobs_request(self.args, request)
             sampling_params = request["sampling_params"]
-            replay["sampler_logprobs"] = dict(
+            generate_options["sampler_logprobs"] = dict(
                 count=self.args.rollout_top_logprobs_num,
                 temperature=self.args.rollout_temperature,
                 top_p=self.args.rollout_top_p,
@@ -158,7 +161,7 @@ class AvaCoreRollout:
                 mode=self.args.rollout_sampling_logprobs_mode,
             )
         try:
-            traces = await self.generate_fn(row, sampling_params=sampling_params, **replay)
+            traces = await self.generate_fn(row, sampling_params=sampling_params, **generate_options)
         except RECOVERABLE_ERRORS as error:
             logger.warning("AvaCore rollout of sample %s aborted: %r", sample.index, error)
             return None
