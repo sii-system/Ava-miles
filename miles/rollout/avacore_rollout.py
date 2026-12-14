@@ -1,6 +1,5 @@
 import asyncio
 import copy
-import hashlib
 import logging
 import os
 from argparse import Namespace
@@ -11,8 +10,6 @@ from math import isfinite
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-import pybase64
 from ava_core.config import interpolated, launch_converter
 from ava_core.core import Schema, Trace
 from ava_core.core.trace import iter_trace_nodes
@@ -24,9 +21,9 @@ from ava_core.runner import RECOVERABLE_ERRORS
 from ava_core.store.core import Run
 from ava_core.store.postgres import PostgresBackend
 
+from miles.rollout.avacore_routing import routing_versions
 from miles.rollout.avacore_vision import training_images
 from miles.rollout.base_types import GenerateFnInput, GenerateFnOutput
-from miles.rollout.errors import FatalRolloutError, RolloutSampleError
 from miles.rollout.generate_utils.rollout_topk_logprobs import (
     append_rollout_topk_logprobs,
     configure_rollout_topk_logprobs_request,
@@ -203,11 +200,11 @@ class AvaCoreRollout:
             if any(not node.segments for node in generated):
                 raise ValueError("Training requires token-level segments for every generated turn")
             if generated - owned:
-                samples.append(
+                samples.extend(
                     await asyncio.to_thread(
                         filled,
                         self.args,
-                        copy.deepcopy(sample),
+                        sample,
                         trace,
                         reward.score,
                         owned=set(owned),
@@ -317,54 +314,35 @@ def conversation_tips(traces: tuple[Trace, ...]) -> Iterator[Trace]:
     yield from tips
 
 
-def _trace_routed_experts(segments, num_layers: int, top_k: int) -> np.ndarray:
-    """Append each generated turn after checking its expert row span and overlap."""
-    row_bytes = num_layers * top_k * np.dtype("<i4").itemsize
-    data = bytearray()
-    covered = 0
-    offset = 0
-    for segment in segments:
-        offset += len(segment.tokens)
-        if not segment.is_generated:
-            continue
-
-        span = segment.metadata.get("routed_experts_span")
-        if not isinstance(span, dict) or "recomputed_prefix" not in span:
-            raise FatalRolloutError("Routing replay requires routed_experts_span from SGLang via AvaCore")
-        end = offset - 1
-        start = span.get("start")
-        reported_end = span.get("end")
-        if type(start) is not int or type(reported_end) is not int or (start, reported_end) != (covered, end):
-            raise RolloutSampleError(f"Expected routed expert rows [{covered}, {end}), got [{start}, {reported_end})")
-
-        overlap = span["recomputed_prefix"]
-        if overlap is not None:
-            if not isinstance(overlap, dict):
-                raise RolloutSampleError("Invalid recomputed routed expert span")
-            left, right = overlap.get("start"), overlap.get("end")
-            if type(left) is not int or type(right) is not int or not 0 <= left < right == covered:
-                raise RolloutSampleError(f"Invalid recomputed routed expert range [{left}, {right})")
-            with memoryview(data)[left * row_bytes : right * row_bytes] as previous:
-                digest = hashlib.sha256(previous).hexdigest()
-            if digest != overlap.get("sha256"):
-                raise RolloutSampleError(f"Recomputed expert IDs differ at trace rows [{left}, {right})")
-
-        chunk = segment.metadata.get("routed_experts")
-        if not isinstance(chunk, (bytes, str)):
-            raise RolloutSampleError("Missing routed expert IDs for a generated trace segment")
-        try:
-            chunk = pybase64.b64decode(chunk, validate=True) if isinstance(chunk, str) else chunk
-        except ValueError as error:
-            raise RolloutSampleError("Malformed routed expert payload") from error
-        if len(chunk) != (end - covered) * row_bytes:
-            raise RolloutSampleError(f"Incorrect routed expert payload size for trace rows [{covered}, {end})")
-        data.extend(chunk)
-        covered = end
-
-    return np.frombuffer(data, dtype="<i4").reshape(covered, num_layers, top_k)
-
-
 def filled(
+    args: Namespace,
+    sample: Sample,
+    trace: Trace,
+    reward: float,
+    *,
+    owned: set[Trace] | None = None,
+    turn_scores: dict[Trace, float] | None = None,
+    evaluation: bool = False,
+) -> list[Sample]:
+    """Assign each supervised turn once, even across branches and routing changes."""
+    claimed = set(owned or ())
+    if args.use_rollout_routing_replay and sample.status != Sample.Status.ABORTED:
+        versions = routing_versions(trace, claimed, args.num_layers, args.moe_router_topk)
+    else:
+        versions = [(trace, None)]
+    samples = []
+    for tip, experts in versions:
+        result = _fill_sample(
+            args, copy.deepcopy(sample), tip, reward, owned=claimed, turn_scores=turn_scores, evaluation=evaluation
+        )
+        if experts is not None:
+            result.rollout_routed_experts = experts
+        samples.append(result)
+        claimed.update(node for node in tip.prefixes if node.generated)
+    return samples
+
+
+def _fill_sample(
     args: Namespace,
     sample: Sample,
     trace: Trace,
@@ -423,8 +401,6 @@ def filled(
             message.metadata | {"output_token_logprobs": [None] * (end - start)},
             output_end=end,
         )
-    if args.use_rollout_routing_replay and sample.status != Sample.Status.ABORTED:
-        sample.rollout_routed_experts = _trace_routed_experts(segments, args.num_layers, args.moe_router_topk)
     sample.multimodal_train_inputs = training_images(segments)
     sample.reward = reward
     return sample
