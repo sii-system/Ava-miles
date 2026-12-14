@@ -17,7 +17,6 @@ from miles.backends.dmodel_utils.parallel import create_dmodel_parallel_state
 from miles.backends.dmodel_utils.step_runner import DModelStepRunner
 from miles.backends.training_utils.metrics.update import collect_update_metrics
 from miles.backends.training_utils.parallel import get_parallel_state, set_parallel_state
-from miles.backends.training_utils.replay import routing_replay
 from miles.backends.training_utils.torch_native.actor import TorchNativeTrainRayActor
 from miles.utils.context_utils import with_defer
 from miles.utils.distributed_utils import get_gloo_group
@@ -58,6 +57,7 @@ def configure_worker_cache(cache_dir: str | None, rank: int) -> dict[str, str]:
 
 class DModelTrainRayActor(TorchNativeTrainRayActor):
     backend_name = "dmodel"
+    routing_replay_uses_batches = True
 
     @with_defer(lambda: Timer().start("train_wait"))
     def init(
@@ -83,7 +83,6 @@ class DModelTrainRayActor(TorchNativeTrainRayActor):
 
         self.prof = TrainProfiler(args)
         self.load_hf_assets()
-        routing_replay.enable(args)
         configure_worker_cache(args.dmodel_cache_dir, dist.get_rank())
 
         self.engine = DModelEngine(args)
@@ -132,6 +131,7 @@ class DModelTrainRayActor(TorchNativeTrainRayActor):
             sync_every_microbatch=self.engine.config.training.gradient_accumulation_sync_grad,
             parallelism=self.engine.parallelism,
             keep_train_mode=self.args.advantage_estimator == "gspo",
+            routing_replay=self.engine.routing_replay,
         )
 
     def _before_optimizer_steps(self, rollout_id: int, rollout_data: dict) -> None:

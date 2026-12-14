@@ -39,8 +39,6 @@ _UNSUPPORTED_FLAGS = (
     "use_critic",
     "use_opd",
     "use_sampling_support_replay",
-    "use_routing_replay",
-    "use_rollout_routing_replay",
     "use_indexer_replay",
     "use_rollout_indexer_replay",
     "offload_train",
@@ -55,6 +53,8 @@ def validate_dmodel_args(args) -> None:
     if args.optimizer not in {"adam", "muon"}:
         raise ValueError("DModel backend requires --optimizer adam or muon")
     enabled_unsupported = [name for name in _UNSUPPORTED_FLAGS if getattr(args, name, False)]
+    if getattr(args, "use_routing_replay", False) and not getattr(args, "use_rollout_routing_replay", False):
+        enabled_unsupported.append("use_routing_replay without use_rollout_routing_replay")
     if getattr(args, "ref_update_interval", None) is not None:
         enabled_unsupported.append("ref_update_interval")
     if enabled_unsupported:

@@ -11,6 +11,7 @@ from miles.backends.dmodel_utils.config import load_dmodel_config
 from miles.backends.dmodel_utils.optimizer import create_dmodel_optimizer_and_scheduler
 from miles.backends.dmodel_utils.patches import apply_dmodel_dev_patches
 from miles.backends.dmodel_utils.policy_scores import install_rl_output_head
+from miles.backends.dmodel_utils.routing_replay import DModelRoutingReplay
 
 logger = logging.getLogger(__name__)
 
@@ -110,8 +111,11 @@ class DModelEngine:
 
         self.family, self.model_config = resolve_model_config(self.config)
         self.model_config = apply_config_overrides(self.config, self.model_config)
+        self.routing_replay = None
         self.model, self.parallelism = self._build_policy(
-            self.config, disable_prefetch=not getattr(args, "_dmodel_fsdp_explicit_prefetch", True)
+            self.config,
+            disable_prefetch=not getattr(args, "_dmodel_fsdp_explicit_prefetch", True),
+            replay_layers=args.num_layers if args.use_rollout_routing_replay else None,
         )
         op_glue.refresh_report()
         if torch.distributed.get_rank() == 0:
@@ -141,11 +145,13 @@ class DModelEngine:
         )
         maybe_compile_muon(self.optimizer, self.config.compile)
 
-    def _build_policy(self, config, *, disable_prefetch=False, parallelism=None):
+    def _build_policy(self, config, *, disable_prefetch=False, parallelism=None, replay_layers: int | None = None):
         import dmodel.train as dmodel_train
 
         device = f"cuda:{torch.cuda.current_device()}"
         model = dmodel_train.build_meta_model(config, self.family, self.model_config)
+        if replay_layers is not None:
+            self.routing_replay = DModelRoutingReplay(model, num_layers=replay_layers)
         install_rl_output_head(model)
         if parallelism is None:
             model, parallelism = dmodel_train.apply_parallelism(model, config, torch.distributed.get_world_size())

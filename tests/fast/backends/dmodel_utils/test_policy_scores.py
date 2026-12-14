@@ -228,7 +228,7 @@ def test_projection_returns_autograd_tensors_and_omits_prompt_rows(monkeypatch):
 
     def observe_outputs(_module, _inputs, output):
         for results in output:
-            for log_prob, entropy in results:
+            for log_prob, _ in results:
                 assert isinstance(log_prob, torch.Tensor)
                 log_prob.register_hook(lambda grad: backward_outputs.append(grad.shape))
         # Emulate a module wrapper replacing returned tensors. The scorer must
@@ -348,8 +348,8 @@ def test_dense_qwen_forward_and_projection_match_its_native_logits():
         expected = model(tokens, varlen_metadata=PackedSequenceMetadata(document_positions=positions)).detach()
     from miles.backends.dmodel_utils.policy_scores import install_rl_output_head
 
-    replace_output_head_for_chunked_cross_entropy(model)
-    head = install_rl_output_head(model)
+    head = replace_output_head_for_chunked_cross_entropy(model)
+    install_rl_output_head(model)
     runner = DModelStepRunner(model, None, None, head, max_grad_norm=1)
     batch = {"tokens": tokens, "position_ids": positions}
     with torch.autocast("cuda", dtype=torch.bfloat16):

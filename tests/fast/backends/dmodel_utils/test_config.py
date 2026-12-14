@@ -57,6 +57,10 @@ def test_argument_contract_accepts_initial_policy_backend():
     validate_dmodel_args(_args())
 
 
+def test_argument_contract_accepts_rollout_routing_replay():
+    validate_dmodel_args(_args(use_routing_replay=True, use_rollout_routing_replay=True))
+
+
 def test_online_argument_contract_accepts_gpu_resident_muon():
     validate_dmodel_args(_args(debug_train_only=False, optimizer="muon"))
 
@@ -126,7 +130,6 @@ def test_argument_contract_accepts_optimizer_only_offload():
         ("optimizer", "sgd"),
         ("use_sampling_support_replay", True),
         ("use_routing_replay", True),
-        ("use_rollout_routing_replay", True),
         ("use_indexer_replay", True),
         ("use_rollout_indexer_replay", True),
         ("offload_train", True),

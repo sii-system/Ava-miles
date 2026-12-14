@@ -70,6 +70,7 @@ SAMPLING_MASK_KEYS = ["rollout_sampling_mask_ids", "rollout_sampling_mask_offset
 
 class TorchNativeTrainRayActor(TrainRayActor):
     backend_name: ClassVar[str]
+    routing_replay_uses_batches: ClassVar[bool] = False
     model_parts: Sequence[torch.nn.Module]
     optimizers: Sequence[torch.optim.Optimizer]
     weight_updater: WeightUpdater
@@ -191,14 +192,15 @@ class TorchNativeTrainRayActor(TrainRayActor):
     def _train_core(self, rollout_id: int, rollout_data: dict) -> None:
         data_iterators, num_microbatches = get_data_iterator(self.args, self.model_parts, rollout_data)
         assert num_microbatches, f"empty microbatch schedule for micro_batch_size={self.args.micro_batch_size}"
-        routing_replay.fill(
-            self.args,
-            self.model_parts,
-            data_iterators,
-            num_microbatches,
-            rollout_data,
-            align=self.align_token_side_channel,
-        )
+        if not self.routing_replay_uses_batches:
+            routing_replay.fill(
+                self.args,
+                self.model_parts,
+                data_iterators,
+                num_microbatches,
+                rollout_data,
+                align=self.align_token_side_channel,
+            )
         data_iterator = data_iterators[0]
         runner = self._step_runner()
 
@@ -293,6 +295,8 @@ class TorchNativeTrainRayActor(TrainRayActor):
             )
 
     def _fetch_batches(self, progress, data_iterator: DataIterator, keys: list[str]) -> Iterator[dict]:
+        if self.routing_replay_uses_batches and self.args.use_rollout_routing_replay:
+            keys = [*keys, "rollout_routed_experts"]
         for _ in progress:
             yield get_batch(
                 data_iterator,

@@ -1,11 +1,13 @@
 import math
 from collections.abc import Callable, Iterable
+from contextlib import nullcontext
 
 import torch
 import torch.distributed as dist
 
 from miles.backends.dmodel_utils.batch import dmodel_forward_kwargs
 from miles.backends.dmodel_utils.policy_scores import DModelPolicyScores
+from miles.backends.dmodel_utils.routing_replay import DModelRoutingReplay
 from miles.backends.training_utils.torch_native.step_runner import StepMetrics
 from miles.utils.distributed_utils import get_gloo_group
 
@@ -62,34 +64,48 @@ class DModelStepRunner:
         sync_every_microbatch: bool = False,
         parallelism=None,
         keep_train_mode: bool = False,
+        routing_replay: DModelRoutingReplay | None = None,
     ):
         self.model = model
         self.optimizer = optimizer
         self.scheduler = scheduler
         self.output_head = output_head
         self.parallelism = parallelism
+        self.routing_replay = routing_replay
         self.max_grad_norm = max_grad_norm
         self.sync_every_microbatch = sync_every_microbatch
         self.keep_train_mode = keep_train_mode
 
-    def _forward(self, batch: dict) -> DModelPolicyScores:
-        layout = None
-        if self.parallelism is not None and self.parallelism.ulysses_enabled:
-            from dmodel.parallelism.context_parallel.context_layout import ContextShardLayout
+    def _context_layout(self, batch: dict):
+        if self.parallelism is None or not self.parallelism.ulysses_enabled:
+            return None
+        from dmodel.parallelism.context_parallel.context_layout import ContextShardLayout
 
-            length = batch["tokens"].numel() * self.parallelism.context_parallel_size
-            layout = ContextShardLayout.from_parallelism(self.parallelism, length)
+        length = batch["tokens"].numel() * self.parallelism.context_parallel_size
+        return ContextShardLayout.from_parallelism(self.parallelism, length)
+
+    def _forward(self, batch: dict) -> DModelPolicyScores:
+        layout = self._context_layout(batch)
         hidden = self.model(**dmodel_forward_kwargs(batch, context_layout=layout))
         if not isinstance(hidden, torch.Tensor):
             raise TypeError(f"DModel policy forward must return hidden states, got {type(hidden).__name__}")
         return DModelPolicyScores(hidden, self.output_head, context_layout=layout)
+
+    def _replay_microbatch(self, batch: dict):
+        if self.routing_replay is None:
+            return nullcontext()
+        return self.routing_replay.microbatch(batch, tokens=batch["tokens"], context_layout=self._context_layout(batch))
 
     def forward_only_step(self, batches: Iterable[dict], compute: Callable) -> list:
         was_training = self.model.training
         if not self.keep_train_mode:
             self.model.eval()
         try:
-            return [compute(self._forward(batch), batch) for batch in batches]
+            results = []
+            for batch in batches:
+                with self._replay_microbatch(batch):
+                    results.append(compute(self._forward(batch), batch))
+            return results
         finally:
             self.model.train(was_training)
 
@@ -100,9 +116,9 @@ class DModelStepRunner:
             prepare_gradient_accumulation(
                 self.model, index, len(batches), sync_every_microbatch=self.sync_every_microbatch
             )
-            scores = self._forward(batch)
-            loss, log_dict = loss_closure(scores, batch)
-            loss.backward()
+            with self._replay_microbatch(batch):
+                loss, log_dict = loss_closure(self._forward(batch), batch)
+                loss.backward()
             logs.append(log_dict)
         finish_gradient_accumulation(self.model)
         return logs
