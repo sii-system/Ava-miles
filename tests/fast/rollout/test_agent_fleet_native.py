@@ -1,9 +1,13 @@
 """Native AvaCore integration tests; skip explicitly when its runtime is absent."""
 
 import asyncio
+import hashlib
 from argparse import Namespace
 from copy import deepcopy
+from dataclasses import replace
 
+import numpy as np
+import pybase64
 import pytest
 
 pytest.importorskip("ava_core", reason="native AvaCore is not installed; protocol tests are separate")
@@ -13,6 +17,7 @@ from ava_core.core.segment import ChatSegment
 from ava_core.core.trace import Trace
 from miles.rollout.agent_fleet import FleetRollout, _assemble_episode
 from miles.rollout.avacore_rollout import conversation_tips, filled
+from miles.rollout.errors import FatalRolloutError, RolloutSampleError
 from miles.utils.types import Sample
 
 
@@ -105,3 +110,48 @@ def test_native_trace_to_miles_to_episode_owns_each_generated_token_once():
     assert sum(sum(s.loss_mask) for s in [episode, *episode.branches]) == 5
     assert episode.tokens == [10, 11, 20, 21, 30, 31]
     assert episode.branches[0].tokens == [10, 11, 20, 21, 40, 41, 42]
+
+
+@pytest.mark.parametrize("case", ["cache-hit", "matches", "changed", "wrong-row-count", "legacy"])
+def test_filled_checks_each_routed_expert_span(case):
+    branch, _ = native_traces()
+    first_rows = np.arange(3 * 2 * 2, dtype="<i4").reshape(3, 2, 2)
+    final_rows = np.arange(3 * 2 * 2, 5 * 2 * 2, dtype="<i4").reshape(2, 2, 2)
+
+    def with_routing(trace, rows, span, *, prev=None):
+        prompt, output = trace.segments
+        metadata = {"routed_experts": pybase64.b64encode(rows.tobytes()).decode("ascii")}
+        if span is not None:
+            metadata["routed_experts_span"] = span
+        return replace(trace, prev=prev, segments=(prompt, replace(output, metadata=metadata)))
+
+    first_span = {"start": 0, "end": 3, "recomputed_prefix": None}
+    overlap = {"start": 1, "end": 3, "sha256": hashlib.sha256(first_rows[1:]).hexdigest()}
+    if case == "changed":
+        overlap["sha256"] = hashlib.sha256(first_rows[:2]).hexdigest()
+    final_span = {"start": 3, "end": 5, "recomputed_prefix": None if case == "cache-hit" else overlap}
+    if case == "wrong-row-count":
+        # A missing row in the first turn and an extra row in the second keep the total unchanged.
+        first_rows, final_rows = first_rows[:2], np.concatenate((first_rows[2:], final_rows))
+    first = with_routing(branch.prev, first_rows, first_span)
+    branch = with_routing(branch, final_rows, None if case == "legacy" else final_span, prev=first)
+    args = Namespace(
+        sglang_speculative_algorithm=None,
+        use_rollout_routing_replay=True,
+        rollout_top_logprobs_num=0,
+        num_layers=2,
+        moe_router_topk=2,
+    )
+
+    if case == "legacy":
+        with pytest.raises(FatalRolloutError, match="requires routed_experts_span"):
+            filled(args, Sample(index=1), branch, 1.0)
+    elif case == "changed":
+        with pytest.raises(RolloutSampleError, match="Recomputed expert IDs differ"):
+            filled(args, Sample(index=1), branch, 1.0)
+    elif case == "wrong-row-count":
+        with pytest.raises(RolloutSampleError, match="Incorrect routed expert payload size"):
+            filled(args, Sample(index=1), branch, 1.0)
+    else:
+        sample = filled(args, Sample(index=1), branch, 1.0)
+        np.testing.assert_array_equal(sample.rollout_routed_experts, np.concatenate((first_rows, final_rows)))
