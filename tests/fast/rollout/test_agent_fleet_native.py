@@ -3,7 +3,6 @@
 import asyncio
 import hashlib
 from argparse import Namespace
-from copy import deepcopy
 from dataclasses import replace
 
 import numpy as np
@@ -15,9 +14,11 @@ pytest.importorskip("ava_core", reason="native AvaCore is not installed; protoco
 from ava_core.core.message import ChatMessage
 from ava_core.core.segment import ChatSegment
 from ava_core.core.trace import Trace
+from miles.ray.rollout.episode_conversion import convert_episodes
 from miles.rollout.agent_fleet import FleetRollout, _assemble_episode
 from miles.rollout.avacore_rollout import conversation_tips, filled
 from miles.rollout.errors import FatalRolloutError, RolloutSampleError
+from miles.utils.sampling_mask import RolloutSamplingMask
 from miles.utils.types import Sample
 
 
@@ -95,7 +96,7 @@ def test_native_trace_to_miles_to_episode_owns_each_generated_token_once():
     original = Sample(index=1, group_index=2, rollout_id=3)
     owned, samples = set(), []
     for trace in conversation_tips(traces):
-        samples.append(filled(args, deepcopy(original), trace, 1.0, owned=set(owned)))
+        samples.extend(filled(args, original, trace, 1.0, owned=set(owned)))
         owned.update(node for node in trace.prefixes if node.generated)
     episode = _assemble_episode(
         original,
@@ -112,46 +113,111 @@ def test_native_trace_to_miles_to_episode_owns_each_generated_token_once():
     assert episode.branches[0].tokens == [10, 11, 20, 21, 40, 41, 42]
 
 
-@pytest.mark.parametrize("case", ["cache-hit", "matches", "changed", "wrong-row-count", "legacy"])
-def test_filled_checks_each_routed_expert_span(case):
-    branch, _ = native_traces()
-    first_rows = np.arange(3 * 2 * 2, dtype="<i4").reshape(3, 2, 2)
-    final_rows = np.arange(3 * 2 * 2, 5 * 2 * 2, dtype="<i4").reshape(2, 2, 2)
-
-    def with_routing(trace, rows, span, *, prev=None):
-        prompt, output = trace.segments
-        metadata = {"routed_experts": pybase64.b64encode(rows.tobytes()).decode("ascii")}
-        if span is not None:
-            metadata["routed_experts_span"] = span
-        return replace(trace, prev=prev, segments=(prompt, replace(output, metadata=metadata)))
-
-    first_span = {"start": 0, "end": 3, "recomputed_prefix": None}
-    overlap = {"start": 1, "end": 3, "sha256": hashlib.sha256(first_rows[1:]).hexdigest()}
-    if case == "changed":
-        overlap["sha256"] = hashlib.sha256(first_rows[:2]).hexdigest()
-    final_span = {"start": 3, "end": 5, "recomputed_prefix": None if case == "cache-hit" else overlap}
-    if case == "wrong-row-count":
-        # A missing row in the first turn and an extra row in the second keep the total unchanged.
-        first_rows, final_rows = first_rows[:2], np.concatenate((first_rows[2:], final_rows))
-    first = with_routing(branch.prev, first_rows, first_span)
-    branch = with_routing(branch, final_rows, None if case == "legacy" else final_span, prev=first)
-    args = Namespace(
+def replay_args():
+    return Namespace(
         sglang_speculative_algorithm=None,
         use_rollout_routing_replay=True,
         rollout_top_logprobs_num=0,
         num_layers=2,
         moe_router_topk=2,
+        advantage_estimator="grpo",
+        train_backend="dmodel",
+        use_dynamic_global_batch_size=True,
+        global_batch_size=2,
+        rollout_batch_size=1,
+        n_samples_per_prompt=2,
+        rewards_normalization=True,
+        grpo_std_normalization=True,
+        quantile_k=None,
+        reward_key=None,
+        multi_lora_n_adapters=0,
     )
 
+
+def routed_turn(node, rows, prev=None, *, patch=False):
+    prompt, output = node.segments
+    start = prev.start_len if prev else 0
+    digests = "".join(hashlib.sha256(rows[i : i + 256]).hexdigest() for i in range(0, len(rows), 256))
+    span = {"start": start, "end": len(rows), "digests": digests, "patches": []}
+    if patch:
+        span["patches"].append({"start": 0, "end": start, "experts": pybase64.b64encode(rows[:start]).decode()})
+    meta = {"routed_experts": pybase64.b64encode(rows[start:]).decode(), "routed_experts_span": span}
+    return replace(node, prev=prev, segments=(prompt, replace(output, metadata=meta)))
+
+
+@pytest.mark.parametrize(
+    "case", ["hit", "recomputed", "identical-patch", "bad-size", "bad-patch", "missing-patch", "legacy"]
+)
+def test_filled_checks_each_routed_expert_span(case):
+    branch, _ = native_traces()
+    rows = np.arange(20, dtype="<i4").reshape(5, 2, 2)
+    first = routed_turn(branch.prev, rows[:3])
+    branch = routed_turn(branch, rows, first, patch=case in ("bad-patch", "identical-patch"))
+    meta = branch.segments[-1].metadata
+    span = meta["routed_experts_span"]
     if case == "legacy":
+        del meta["routed_experts_span"]
         with pytest.raises(FatalRolloutError, match="requires routed_experts_span"):
-            filled(args, Sample(index=1), branch, 1.0)
-    elif case == "changed":
-        with pytest.raises(RolloutSampleError, match="Recomputed expert IDs differ"):
-            filled(args, Sample(index=1), branch, 1.0)
-    elif case == "wrong-row-count":
-        with pytest.raises(RolloutSampleError, match="Incorrect routed expert payload size"):
-            filled(args, Sample(index=1), branch, 1.0)
-    else:
-        sample = filled(args, Sample(index=1), branch, 1.0)
-        np.testing.assert_array_equal(sample.rollout_routed_experts, np.concatenate((first_rows, final_rows)))
+            filled(replay_args(), Sample(index=1), branch, 1.0)
+        return
+    if case == "bad-size":
+        first.segments[-1].metadata["routed_experts"] = rows[:2].tobytes()
+        meta["routed_experts"] = rows[2:].tobytes()
+    if case == "bad-patch":
+        span["patches"][0]["end"] = 4
+    if case == "missing-patch":
+        span["digests"] = "0" * 64
+    if case in ("bad-size", "bad-patch", "missing-patch"):
+        with pytest.raises(RolloutSampleError):
+            filled(replay_args(), Sample(index=1), branch, 1.0)
+        return
+    if case == "recomputed":
+        span["recomputed_start"] = 0
+    (sample,) = filled(replay_args(), Sample(index=1), branch, 1.0)
+    np.testing.assert_array_equal(sample.rollout_routed_experts, rows)
+
+
+def test_changed_routing_preserves_old_and_new_losses_and_episode_weight():
+    args = replay_args()
+    branch, _ = native_traces()
+    old = np.arange(12, dtype="<i4").reshape(3, 2, 2)
+    new = np.arange(20, dtype="<i4").reshape(5, 2, 2) + 1
+    first = routed_turn(branch.prev, old)
+    second = routed_turn(branch, new, first, patch=True)
+    episodes = []
+    for i in range(2):
+        original = Sample(index=i, group_index=0, rollout_id=i)
+        samples = filled(args, original, second, float(i), turn_scores={first: 0.1, second: 0.2})
+        for sample in samples:
+            sample.rollout_sampling_mask = RolloutSamplingMask.from_mask_list(
+                [[token] for token in sample.tokens[-sample.response_length :]]
+            )
+        assert [s.loss_mask for s in samples] == [[1, 1], [0, 0, 0, 1]]
+        np.testing.assert_array_equal(samples[0].rollout_routed_experts, old)
+        np.testing.assert_array_equal(samples[1].rollout_routed_experts, new)
+        episodes.append(_assemble_episode(original, samples, {"reward": float(i)}))
+    data = convert_episodes(args, episodes)
+    assert data["raw_reward"] == [0.0, 1.0]
+    assert data["turn_advantage_weights"] == [[0.1, 0.1], [0.2], [1.1, 1.1], [1.2]]
+    assert [ids.tolist() for ids in data["rollout_sampling_mask_ids"]] == [[20, 21], [31]] * 2
+    assert data["rollout_mask_sums"] == [2, 1, 2, 1]
+    assert data["sample_weights"] == pytest.approx([4 / 3, 2 / 3] * 2)
+    assert data["training_token_counts"]["supervised_tokens"] == 6
+    assert [len(rows) for rows in data["rollout_routed_experts"]] == [3, 5, 3, 5]
+    # A sibling branch must inherit the patch without training a shared turn twice.
+    (sibling,) = filled(args, original, second, 1.0, owned={first})
+    assert sibling.loss_mask == [0, 0, 0, 1]
+    np.testing.assert_array_equal(sibling.rollout_routed_experts, new)
+
+
+def test_multiple_routing_changes_keep_compatible_turns_together():
+    branch, _ = native_traces()
+    rows = np.arange(36, dtype="<i4").reshape(9, 2, 2)
+    first = routed_turn(branch.prev, rows[:3])
+    second = routed_turn(branch, rows[:5] + 1, first, patch=True)
+    third = routed_turn(branch, rows[:7] + 1, second)
+    fourth = routed_turn(branch, rows + 2, third, patch=True)
+    samples = filled(replay_args(), Sample(index=1), fourth, 1.0)
+    assert [sum(s.loss_mask) for s in samples] == [2, 2, 1]
+    for i, length in enumerate((3, 7, 9)):
+        np.testing.assert_array_equal(samples[i].rollout_routed_experts, rows[:length] + i)

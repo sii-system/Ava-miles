@@ -16,19 +16,41 @@ logger = logging.getLogger(__name__)
 SUPPORTED_BACKENDS = {"megatron", "dmodel"}
 
 
+def _response_slice(branch, first: int, end: int):
+    """Keep per-response metadata aligned when earlier routing versions own the prefix loss."""
+    sample = copy(branch)
+    sample.branches = []
+    if first == 0 and end == branch.response_length:
+        return sample
+    sample.response_length = end - first
+    for field in (
+        "loss_mask",
+        "rollout_log_probs",
+        "turn_advantage_offsets",
+        "rollout_topk_token_ids",
+        "rollout_topk_log_probs",
+        "teacher_log_probs",
+        "opd_reverse_kl",
+    ):
+        if (values := getattr(branch, field, None)) is not None:
+            setattr(sample, field, values[first:end])
+    if (mask := branch.rollout_sampling_mask) is not None:
+        ids, offsets = mask._as_tensors()
+        sample.rollout_sampling_mask = type(mask)(
+            ids=ids[offsets[first] : offsets[end]], offsets=offsets[first : end + 1] - offsets[first]
+        )
+    return sample
+
+
 def _windows(branch, width: int):
     n = len(branch.tokens)
     prompt = n - branch.response_length
     if not width or n <= width:
         first = branch.loss_mask.index(1)
-        sample = copy(branch)
-        sample.branches = []
         # Keep the response coordinates of every candidate row, including masked tool text.
-        if first and branch.rollout_topk_token_ids is None:
-            sample.loss_mask = branch.loss_mask[first:]
-            sample.rollout_log_probs = branch.rollout_log_probs[first:]
-            sample.response_length -= first
-        yield sample
+        if branch.rollout_topk_token_ids is not None:
+            first = 0
+        yield _response_slice(branch, first, branch.response_length)
         return
     for start in range(0, n - 1, width - 1):
         end = min(start + width, n)
@@ -39,12 +61,8 @@ def _windows(branch, width: int):
             first = branch.loss_mask.index(1, lo, hi)
         except ValueError:
             continue
-        sample = copy(branch)
-        sample.branches = []
+        sample = _response_slice(branch, first, hi)
         sample.tokens = branch.tokens[start:end]
-        sample.loss_mask = branch.loss_mask[first:hi]
-        sample.rollout_log_probs = branch.rollout_log_probs[first:hi]
-        sample.response_length = len(sample.loss_mask)
         sample.weight_versions = [
             WeightVersionsPerCall(
                 [
@@ -121,7 +139,7 @@ def convert_episodes(args, samples):
             segments, weights, rewards, group_ids = map(list, zip(*kept, strict=True))
 
     while len(segments) < batch_size:
-        padding = copy(segments[0])
+        padding = _response_slice(segments[0], 0, 1)
         padding.tokens = padding.tokens[:2]
         padding.response_length = 1
         padding.loss_mask = [0]
